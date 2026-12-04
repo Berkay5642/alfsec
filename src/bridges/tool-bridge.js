@@ -4,7 +4,9 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import { isNonPublicAddress, parseHttpsTarget, parseScanTarget } from "../security/target.js";
+import { NATIVE_ENGINES } from "../engines/native-engines.js";
 
 const RECOMMENDATIONS = {
   nmap: {
@@ -31,27 +33,33 @@ const RECOMMENDATIONS = {
     macos: "brew install bind",
     windows: "winget install ISC.BIND"
   },
-  cipherghost: {
-    debian: "CipherGhost için yalnızca projenin resmi kurulum kaynağını kullanın.",
-    termux: "CipherGhost için yalnızca projenin resmi kurulum kaynağını kullanın.",
-    macos: "CipherGhost için yalnızca projenin resmi kurulum kaynağını kullanın.",
-    windows: "CipherGhost için yalnızca projenin resmi kurulum kaynağını kullanın."
-  },
   tor: {
     debian: "sudo apt install tor",
     termux: "pkg install tor",
     macos: "brew install tor",
     windows: "winget install TorProject.Tor"
   },
-  "wg-quick": {
-    debian: "sudo apt install wireguard-tools",
-    termux: "pkg install wireguard-tools",
-    macos: "brew install wireguard-tools",
-    windows: "WireGuard uygulamasını resmi sitesinden kurun."
+  openssl: {
+    debian: "sudo apt install openssl",
+    termux: "pkg install openssl",
+    macos: "brew install openssl",
+    windows: "winget install ShiningLight.OpenSSL"
+  },
+  traceroute: {
+    debian: "sudo apt install traceroute",
+    termux: "pkg install traceroute",
+    macos: "Traceroute genellikle macOS ile gelir.",
+    windows: "tracert Windows ile gelir."
+  },
+  nc: {
+    debian: "sudo apt install netcat-openbsd",
+    termux: "pkg install netcat-openbsd",
+    macos: "brew install netcat",
+    windows: "Netcat genellikle sistem paket yöneticisiyle kurulabilir."
   }
 };
 
-const TOOL_ALLOWLIST = new Set(["nmap", "curl", "whois", "dig", "tor", "wg-quick", "wg"]);
+const TOOL_ALLOWLIST = new Set(["nmap", "curl", "whois", "dig", "tor", "openssl", "traceroute", "nc"]);
 const DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\.?$/i;
 
 function platformKey() {
@@ -62,7 +70,7 @@ function platformKey() {
 }
 
 function isAvailable(command) {
-  if (!TOOL_ALLOWLIST.has(command) && command !== "cipherghost" && command !== "openssl") return false;
+  if (!TOOL_ALLOWLIST.has(command)) return false;
   const suffixes = process.platform === "win32"
     ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";")
     : [""];
@@ -174,6 +182,7 @@ export function inspectEnvironment() {
       : `${os.type()} ${os.release()}`,
     architecture: os.arch(),
     node: process.version,
+    engines: NATIVE_ENGINES,
     tools: inspectTools()
   };
 }
@@ -259,10 +268,7 @@ export async function queryDns(domain, options = {}) {
 export async function curlHead(input, { execFileImpl = nodeExecFile } = {}) {
   const target = parseHttpsTarget(input);
   const host = target.hostname.replace(/^\[|\]$/g, "");
-  const addresses = await dns.lookup(host, { all: true, verbatim: true });
-  if (!addresses.length || addresses.some(({ address }) => isNonPublicAddress(address))) {
-    throw new Error("curl isteği engellendi: hedef özel veya ayrılmış bir IP adresine çözülüyor.");
-  }
+  const addresses = await resolvePublicTarget(host);
   const selected = addresses[0];
   const resolveAddress = selected.family === 6 ? `[${selected.address}]` : selected.address;
   const { stdout } = await execFileText("curl", [
@@ -287,8 +293,60 @@ export async function curlHead(input, { execFileImpl = nodeExecFile } = {}) {
   return { status, headers, finalUrl: target.toString(), body: "" };
 }
 
+export async function inspectTlsCertificate(input) {
+  const target = parseHttpsTarget(input);
+  const host = target.hostname.replace(/^\[|\]$/g, "");
+  const addresses = await resolvePublicTarget(host);
+  const lookup = (_hostname, options, callback) => {
+    if (options?.all) callback(null, addresses);
+    else callback(null, addresses[0].address, addresses[0].family);
+  };
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      host,
+      port: 443,
+      servername: net.isIP(host) ? undefined : host,
+      rejectUnauthorized: false,
+      lookup
+    });
+    let settled = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const timer = setTimeout(() => finish(new Error("TLS sertifika kontrolü zaman aşımına uğradı.")), 8000);
+    socket.once("secureConnect", () => {
+      const certificate = socket.getPeerCertificate();
+      finish(null, {
+        authorized: socket.authorized,
+        authorizationError: socket.authorizationError ?? null,
+        protocol: socket.getProtocol(),
+        cipher: socket.getCipher()?.name ?? null,
+        subject: certificate.subject?.CN ?? null,
+        issuer: certificate.issuer?.O ?? certificate.issuer?.CN ?? null,
+        validFrom: certificate.valid_from ?? null,
+        validTo: certificate.valid_to ?? null,
+        fingerprint256: certificate.fingerprint256 ?? null
+      });
+    });
+    socket.once("error", error => finish(error));
+  });
+}
+
+async function resolvePublicTarget(host) {
+  const addresses = await dns.lookup(host, { all: true, verbatim: true });
+  if (!addresses.length || addresses.some(({ address }) => isNonPublicAddress(address))) {
+    throw new Error("İstek engellendi: hedef özel veya ayrılmış bir IP adresine çözülüyor.");
+  }
+  return addresses;
+}
+
 export async function inspectPrivacyTools() {
-  const tools = inspectTools(["cipherghost", "tor", "wg-quick"]);
+  const tools = inspectTools(["tor"]);
   const torProxy = await new Promise(resolve => {
     const socket = net.connect({ host: "127.0.0.1", port: 9050 });
     const timer = setTimeout(() => {
@@ -314,22 +372,10 @@ export async function inspectPrivacyTools() {
       torVersion = error.message;
     }
   }
-  let wireGuardInterfaces = [];
-  let wireGuardError = null;
-  if (tools.find(tool => tool.name === "wg-quick")?.available && isAvailable("wg")) {
-    try {
-      const { stdout } = await execFileText("wg", ["show", "interfaces"], { timeout: 3000, maxBuffer: 8192 });
-      wireGuardInterfaces = stdout.trim().split(/\s+/).filter(name => /^[a-zA-Z0-9_.=-]{1,15}$/.test(name));
-    } catch (error) {
-      wireGuardError = error.message;
-    }
-  }
   return {
     tools,
     torProxy,
     torVersion,
-    wireGuardInterfaces,
-    wireGuardError,
-    guidance: "Bu denetim yalnızca araç sürümünü ve yerel arayüz durumunu kontrol eder; VPN/Tor başlatmaz, durdurmaz veya trafiği yönlendirmez. CipherGhost için güvenli salt-okunur durum komutu bilinmediğinden yalnızca varlığı denetlenir."
+    guidance: "Bu denetim yalnızca Tor sürümünü ve yerel SOCKS portunu kontrol eder; VPN/Tor başlatmaz, durdurmaz veya trafiği yönlendirmez."
   };
 }

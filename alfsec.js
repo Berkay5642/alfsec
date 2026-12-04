@@ -10,8 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import zlib from "node:zlib";
-import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   curlHead,
   inspectEnvironment,
@@ -23,12 +22,13 @@ import {
 } from "./src/bridges/tool-bridge.js";
 import { createWebReport, exportWebReport } from "./src/core/security-report.js";
 import { isNonPublicAddress } from "./src/security/target.js";
+import { performScan, startWebServer } from "./src/web/server.js";
+import { NATIVE_ENGINES, runNativeModule } from "./src/engines/native-engines.js";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 
 const KASA_YOLU = path.join(os.homedir(), ".alfsec_kasa.json");
-const _logAls = new AsyncLocalStorage();
 
 // === YARDIMCI: güvenli araç varlık kontrolü (shell'siz, X_OK doğrulamalı) ===
 function _aracVarMi(cmd) {
@@ -465,6 +465,9 @@ async function guncelle() {
 function sistem_bilgi() {
   const report = inspectEnvironment();
   console.log(`=== SİSTEM & ORTAM DURUMU ===\n  • İşletim Sistemi : ${report.platform} (${report.architecture})\n  • Node.js          : ${report.node}`);
+  console.log("  • Yerleşik AlfSec motorları:");
+  report.engines.forEach(engine => console.log(`    [HAZIR] ${engine.name}`));
+  console.log("  • Opsiyonel sistem araçları:");
   report.tools.forEach(tool => console.log(`  • ${tool.name.padEnd(8)}: ${tool.available ? "HAZIR" : `YOK — ${tool.install}`}`));
 }
 
@@ -473,6 +476,10 @@ function doktor() {
   console.log("=== ALFSEC ORTAM DOKTORU ===");
   console.log(`  • İşletim Sistemi : ${report.platform} (${report.architecture})`);
   console.log(`  • Node.js          : ${report.node}`);
+  console.log("  • Yerleşik AlfSec Motorları (Her Zaman Hazır):");
+  report.engines.forEach(engine => {
+    console.log(`    [HAZIR] ${engine.name}`);
+  });
   console.log("  • İsteğe bağlı araçlar:");
   report.tools.forEach(tool => {
     console.log(`    ${tool.available ? "[HAZIR]" : "[EKSİK]"} ${tool.name}${tool.available ? "" : ` — Kurulum: ${tool.install}`}`);
@@ -1586,10 +1593,13 @@ async function satirIsle(satir) {
     }
     console.log("\n▶ Sistem Komutları:");
     console.log("  • tui                                  : Etkileşimli menü modu (TUI)");
-    console.log("  • gui                                  : Web GUI (http://127.0.0.1:8080)");
+    console.log("  • alfsec web [--host 0.0.0.0] [--port 3000] : Güvenli yerel web paneli");
+    console.log("  • alfsec --gui [--host 0.0.0.0] [--port 3000] : Web paneli kısayolu");
     console.log("  • alfsec denetle <alan-adı> [json|html] : HTTPS başlık denetimi ve rapor");
     console.log("  • alfsec doktor                         : Ortam ve araç denetimi");
     console.log("  • alfsec tara <özel-IP> --onay          : Sınırlı yerel Nmap kontrolü");
+    console.log("  • alfsec motor <modül> [girdi]          : Yerleşik, root gerektirmeyen modüller");
+    console.log(`    Modüller: ${NATIVE_ENGINES.map(engine => engine.id).join(", ")}`);
     console.log("  • cikis / exit                         : Programdan çık");
     return;
   }
@@ -1644,164 +1654,8 @@ async function tuiBaslat() {
   }
 }
 
-function guiBaslat() {
-  const origLog = console.log;
-  console.log = (...a) => {
-    const store = _logAls.getStore();
-    if (store) store.push(a.join(" "));
-    else origLog(...a);
-  };
-  const guiCommands = new Set([
-    "doktor", "rapor_disa_aktar", "dns_detay", "dns_guvenlik", "eposta_denetle",
-    "web_denetle", "ssl_analiz", "baslik_analiz", "guvenlik_karnesi",
-    "sertifika_zincir", "ag_kimlik", "sistem_bilgi", "tor_kontrol", "port_rehberi",
-    "metin_temizle_analiz", "ozet_karsilastir", "sifrele", "coz", "ozetle",
-    "base64_kodla", "base64_coz", "hex_kodla", "hex_coz", "jwt_coz",
-    "sifre_uret", "parola_guc"
-  ]);
-  const guiModules = MODULLER.map(([category, entries]) => [
-    category,
-    entries.filter(([command]) => guiCommands.has(command.match(/^([a-z0-9_]+)/i)?.[1]))
-  ]).filter(([, entries]) => entries.length);
-  const docsJson = JSON.stringify(guiModules).replace(/</g, "\\u003c");
-  const HTML = `<!DOCTYPE html><html lang="tr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>AlfSec v10.5 — Türkçe OSINT & Pentest Paneli</title>
-  <style>body{background:#090d16;color:#e2e8f0;font-family:system-ui,sans-serif;margin:0;padding:14px}
-  h2{color:#38bdf8;margin:0 0 12px 0;font-size:18px}.kart{background:#111827;border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:12px}
-  input{width:100%;box-sizing:border-box;background:#090d16;border:1px solid #334155;color:#fff;padding:10px;border-radius:8px;font-family:monospace;margin-bottom:8px}
-  button{background:#0284c7;color:#fff;border:none;padding:8px 12px;border-radius:6px;font-weight:600;cursor:pointer;margin:2px}
-  button.alt{background:#1e293b;color:#38bdf8;border:1px solid #334155}
-  pre{background:#05080f;border:1px solid #1e293b;color:#22c55e;padding:12px;border-radius:8px;min-height:150px;white-space:pre-wrap;font-size:12px}</style></head>
-  <body><h2>🛡️ AlfSec v10.5 — Türkçe Siber Güvenlik & OSINT Merkezi</h2>
-  <div class="kart"><input id="c" value='doktor()'><button id="run">Komutu Çalıştır</button>
-  <button class="alt" id="system">Sistem Durumu</button></div>
-  <div class="kart"><pre id="o">Hazır. Aşağıdaki kategorilerden bir modül seçip tek tıkla Türkçe rapor alabilirsiniz.</pre></div>
-  <div id="moduller"></div>
-  <script nonce="__CSP_NONCE__">const M=${docsJson};const CSRF_TOKEN=__CSRF_TOKEN__;
-  function escHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-  async function calistir(cmd){document.getElementById('c').value=cmd;document.getElementById('o').textContent='⏳ Çalıştırılıyor: '+cmd+'...';try{const r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json','X-AlfSec-Token':CSRF_TOKEN},body:JSON.stringify({command:cmd})});document.getElementById('o').textContent=await r.text();}catch(e){document.getElementById('o').textContent='[HATA] İstek tamamlanamadı: '+e.message;}}
-  document.getElementById('run').addEventListener('click',()=>calistir(document.getElementById('c').value));
-  document.getElementById('system').addEventListener('click',()=>calistir('doktor()'));
-  const alan=document.getElementById('moduller');
-  M.forEach(([kat,list])=>{
-    const kart=document.createElement('div');kart.className='kart';
-    kart.innerHTML='<h3 style="color:#38bdf8;margin-top:0;font-size:14px">📂 '+escHtml(kat)+'</h3>';
-    list.forEach(([cmd,acik,ornek])=>{
-      const row=document.createElement('div');
-      row.style.cssText='padding:6px 0;border-bottom:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;gap:8px';
-      row.innerHTML='<div><b style="color:#22c55e;font-family:monospace">'+escHtml(cmd)+'</b><div style="font-size:12px;color:#94a3b8">'+escHtml(acik)+'</div></div>';
-      const btn=document.createElement('button');btn.className='alt';btn.textContent='Çalıştır';
-      btn.addEventListener('click',()=>calistir(ornek));
-      row.appendChild(btn);kart.appendChild(row);
-    });
-    alan.appendChild(kart);
-  });</script></body></html>`;
-
-  const tokens = new Map();
-  const requestCounts = new Map();
-  const setSecurityHeaders = (res, nonce = "") => {
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Content-Security-Policy", nonce
-      ? `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
-      : "default-src 'none'; frame-ancestors 'none'");
-  };
-  const send = (res, status, body, type = "text/plain; charset=utf-8", nonce = "") => {
-    setSecurityHeaders(res, nonce);
-    res.writeHead(status, { "Content-Type": type });
-    res.end(body);
-  };
-
-  const handleRequest = async (req, res) => {
-    if (req.headers.host !== "127.0.0.1:8080") return send(res, 400, "Invalid Host");
-    const u = new URL(req.url, "http://127.0.0.1:8080");
-    if (req.method === "GET" && u.pathname === "/") {
-      const nonce = crypto.randomBytes(18).toString("base64");
-      const token = crypto.randomBytes(32).toString("base64url");
-      tokens.set(token, Date.now() + 30 * 60 * 1000);
-      while (tokens.size > 128) tokens.delete(tokens.keys().next().value);
-      const page = HTML.replace("__CSP_NONCE__", nonce).replace("__CSRF_TOKEN__", JSON.stringify(token));
-      return send(res, 200, page, "text/html; charset=utf-8", nonce);
-    }
-    if (req.method === "POST" && u.pathname === "/run") {
-      if (req.headers.origin && req.headers.origin !== "http://127.0.0.1:8080") {
-        return send(res, 403, "Origin rejected");
-      }
-      const now = Date.now();
-      const client = req.socket.remoteAddress || "unknown";
-      const limits = requestCounts.get(client) || { start: now, count: 0 };
-      if (now - limits.start >= 60_000) {
-        limits.start = now;
-        limits.count = 0;
-      }
-      limits.count++;
-      requestCounts.set(client, limits);
-      if (limits.count > 30) return send(res, 429, "Too many requests");
-      const submittedToken = String(req.headers["x-alfsec-token"] || "");
-      const expiresAt = tokens.get(submittedToken);
-      if (!expiresAt || expiresAt < now || submittedToken.length !== 43) {
-        return send(res, 403, "Token rejected");
-      }
-      if (!String(req.headers["content-type"] || "").startsWith("application/json")) {
-        return send(res, 415, "JSON required");
-      }
-      let raw = "";
-      try {
-        for await (const chunk of req) {
-          raw += chunk.toString("utf8");
-          if (Buffer.byteLength(raw) > 4096) return send(res, 413, "Request too large");
-        }
-      } catch {
-        return send(res, 400, "Invalid request");
-      }
-      let body;
-      try { body = JSON.parse(raw); }
-      catch { return send(res, 400, "Invalid JSON"); }
-      const command = typeof body?.command === "string" ? body.command : "";
-      const commandName = command.match(/^([a-z0-9_]+)\s*\(/i)?.[1];
-      if (!commandName || !guiCommands.has(commandName)) return send(res, 403, "Command is not available in the local GUI");
-      const satirlar = [];
-      await _logAls.run(satirlar, async () => {
-        try {
-          await satirIsle(command);
-        } catch (e) {
-          satirlar.push("[HATA] " + (e?.message || String(e)));
-        }
-      });
-      return send(res, 200, satirlar.join("\n") || "[✓] Tamamlandı.");
-    }
-    return send(res, 404, "Not Found");
-  };
-  const sunucu = http.createServer((req, res) => {
-    handleRequest(req, res).catch(error => {
-      origLog(`[HATA] GUI isteği işlenemedi: ${error.message}`);
-      if (res.headersSent) res.destroy(error);
-      else send(res, 500, "Internal Server Error");
-    });
-  });
-  sunucu.on("error", e => { origLog(`[HATA] GUI sunucusu başlatılamadı: ${e.message}`); process.exit(1); });
-  sunucu.listen(8080, "127.0.0.1", () => {
-    origLog("[*] AlfSec v10.5 Web GUI hazır: http://127.0.0.1:8080");
-    const url = "http://127.0.0.1:8080";
-    const opener = process.platform === "win32"
-      ? (_aracVarMi("rundll32.exe") ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]] : null)
-      : process.platform === "darwin"
-        ? (_aracVarMi("open") ? ["open", [url]] : null)
-        : _aracVarMi("termux-open-url")
-          ? ["termux-open-url", [url]]
-          : (_aracVarMi("xdg-open") ? ["xdg-open", [url]] : null);
-    if (opener) {
-      const child = execFile(opener[0], opener[1]);
-      child.on("error", error => origLog(`[!] Tarayıcı otomatik açılamadı: ${error.message}`));
-      child.on("exit", code => {
-        if (code !== 0) origLog(`[!] Tarayıcı açıcı ${code ?? "sinyal"} koduyla sonlandı.`);
-      });
-    } else {
-      origLog("[!] Otomatik tarayıcı açıcı bulunamadı; URL'yi kendiniz açabilirsiniz.");
-    }
-  });
+function guiBaslat(options) {
+  return startWebServer(options);
 }
 
 function replBaslat() {
@@ -1836,7 +1690,57 @@ function replBaslat() {
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args[0] === "gui") return guiBaslat();
+  if (["web", "gui", "--gui"].includes(args[0])) {
+    let host = "127.0.0.1";
+    let port = 3000;
+    for (let index = 1; index < args.length; index++) {
+      const option = args[index];
+      const value = args[++index];
+      if (!value) throw new Error(`${option} için değer gerekli.`);
+      if (option === "--host" && ["127.0.0.1", "localhost", "0.0.0.0", "::", "::1"].includes(value)) {
+        host = value;
+      } else if (option === "--port" && /^\d{1,5}$/.test(value) && Number(value) > 0 && Number(value) <= 65535) {
+        port = Number(value);
+      } else {
+        throw new Error(`Web sunucusu seçeneği geçersiz: ${option} ${value}`);
+      }
+    }
+    return guiBaslat({ host, port });
+  }
+  if (args[0] === "motor") {
+    const [module, ...parameters] = args.slice(1);
+    if (!module || !NATIVE_ENGINES.some(engine => engine.id === module)) {
+      throw new Error(`Modül seçin: ${NATIVE_ENGINES.map(engine => engine.id).join(", ")}`);
+    }
+    const input = { kind: module };
+    if (module === "network" || module === "paths") {
+      input.target = parameters[0];
+      input.confirm = parameters.includes("--onay");
+      if (module === "paths") {
+        input.protocol = parameters.includes("--https") ? "https" : "http";
+        const portIndex = parameters.indexOf("--port");
+        if (portIndex >= 0) input.port = parameters[portIndex + 1];
+      }
+    } else if (module === "web" || module === "osint") {
+      input.target = parameters[0];
+    } else if (module === "crypto") {
+      input.action = parameters[0];
+      input.text = parameters[1];
+      input.password = parameters[2];
+    } else if (module === "jwt") {
+      input.action = parameters[0] || "decode";
+      if (input.action === "decode") input.token = parameters[1];
+      else {
+        input.text = parameters[1];
+        input.action = input.action.replace("_", "-");
+      }
+    } else if (module === "file") {
+      input.path = parameters[0];
+    }
+    const result = module === "web" ? await performScan(input) : await runNativeModule(input);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
   if (args[0] === "tui") { if (await tuiBaslat() !== "cli") return; }
   if (["--help", "-h", "help", "yardim"].includes(args[0])) { await satirIsle("yardim"); return; }
   if (["doktor", "doctor"].includes(args[0])) return doktor();

@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>AlfSec · Yerel Güvenlik Paneli</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="AlfSec ana sayfa">
+        <span class="brand-mark" aria-hidden="true">A</span>
+        <span><strong>AlfSec</strong><small>Yerel Güvenlik Paneli</small></span>
+      </a>
+      <div id="connection-state" class="connection-state" role="status">Oturum kilitli</div>
+    </header>
+
+    <main class="layout">
+      <section class="intro">
+        <p class="eyebrow">Savunma · Denetim · Yerel kontrol</p>
+        <h1>Güvenlik durumunu<br><span>anlaşılır şekilde görün.</span></h1>
+        <p class="intro-copy">Araç durumunu kontrol edin, yetkili hedefleri inceleyin ve sonuçları indirilebilir rapora dönüştürün.</p>
+      </section>
+
+      <section class="panel session-panel" aria-labelledby="session-title">
+        <div>
+          <p class="eyebrow">Güvenli oturum</p>
+          <h2 id="session-title">Panel kilidini aç</h2>
+          <p class="muted">Token, AlfSec başlatıldığında terminalde gösterilir. Sayfaya otomatik eklenmez.</p>
+        </div>
+        <form id="token-form" class="token-form">
+          <label for="session-token">Oturum tokenı</label>
+          <div class="token-row">
+            <input id="session-token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="Terminaldeki 43 karakterli token" required>
+            <button class="button button-primary" type="submit">Bağlan</button>
+            <button class="button button-quiet" id="lock-button" type="button">Kilitle</button>
+          </div>
+          <p id="token-message" class="form-message" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <section class="panel doctor-panel" aria-labelledby="doctor-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Sistem doktoru</p>
+            <h2 id="doctor-title">Çalışma zamanı durumu</h2>
+          </div>
+          <button id="refresh-doctor" class="button button-quiet" type="button" disabled>Yenile</button>
+        </div>
+        <h3 class="doctor-subtitle">Yerleşik AlfSec Motorları (Her Zaman Hazır)</h3>
+        <div id="engine-list" class="tool-list" aria-live="polite">
+          <p class="muted">Önce oturumu açın; AlfSec araçları denetlesin.</p>
+        </div>
+        <h3 class="doctor-subtitle">Opsiyonel Sistem Araçları</h3>
+        <div id="tool-list" class="tool-list" aria-live="polite"></div>
+      </section>
+
+      <section class="workspace" aria-labelledby="analysis-title">
+        <div class="section-heading workspace-heading">
+          <div>
+            <p class="eyebrow">Güvenli analiz</p>
+            <h2 id="analysis-title">Kontrol seçin</h2>
+          </div>
+          <span class="scope-note">Aktif tarama yalnızca özel/yerel hedeflerde</span>
+        </div>
+
+        <nav class="tabs" aria-label="Analiz kategorileri">
+          <button class="tab is-active" type="button" data-tab="network">Yerel ağ</button>
+          <button class="tab" type="button" data-tab="web">Web &amp; TLS</button>
+          <button class="tab" type="button" data-tab="paths">Yerel yollar</button>
+          <button class="tab" type="button" data-tab="osint">DNS &amp; WHOIS</button>
+          <button class="tab" type="button" data-tab="privacy">Gizlilik</button>
+          <button class="tab" type="button" data-tab="crypto">Kripto</button>
+          <button class="tab" type="button" data-tab="jwt">JWT &amp; kodlama</button>
+          <button class="tab" type="button" data-tab="file">Dosya</button>
+          <button class="tab" type="button" data-tab="sockets">Soketler</button>
+          <button class="tab" type="button" data-tab="report">Rapor</button>
+        </nav>
+
+        <section class="analysis-panel is-active" data-panel="network">
+          <div class="analysis-copy">
+            <h3>Yerel ağ &amp; port kontrolü</h3>
+            <p>Yerleşik TCP bağlantı motoru; yalnızca tek loopback/özel IP ve açık onay. Harici araç veya root gerekmez.</p>
+          </div>
+          <form class="scan-form" data-kind="network">
+            <label for="network-target">Hedef IP (localhost veya özel ağ)</label>
+            <input id="network-target" name="target" placeholder="192.168.1.1" required>
+            <label class="check-row"><input name="confirm" type="checkbox" required><span>Bu hedefte kontrol yapmaya yetkim var ve kapsamı onaylıyorum.</span></label>
+            <button class="button button-primary" type="submit">Sınırlı port kontrolü</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="web" hidden>
+          <div class="analysis-copy">
+            <h3>Web &amp; SSL/TLS denetimi</h3>
+            <p>HTTPS başlıkları, sertifika güveni ve geçerlilik bilgisi. Özel adresler ve güvensiz yönlendirmeler engellenir.</p>
+          </div>
+          <form class="scan-form" data-kind="web">
+            <label for="web-target">Yetkili alan adı veya HTTPS URL</label>
+            <input id="web-target" name="target" placeholder="example.com" required>
+            <button class="button button-primary" type="submit">Web denetimini başlat</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="paths" hidden>
+          <div class="analysis-copy">
+            <h3>Yerel web yolu kontrolü</h3>
+            <p>Yalnızca onaylı tek yerel IP üzerinde altı sabit yol sorgulanır. Genel hedeflerde keşif yapılmaz.</p>
+          </div>
+          <form class="scan-form" data-kind="paths">
+            <label for="paths-target">Yerel web sunucusu IP adresi</label>
+            <input id="paths-target" name="target" placeholder="127.0.0.1" required>
+            <div class="field-row">
+              <label>Protokol<select name="protocol"><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
+              <label>Port<input name="port" inputmode="numeric" placeholder="80"></label>
+            </div>
+            <label class="check-row"><input name="confirm" type="checkbox" required><span>Bu yerel sunucuyu denetlemeye yetkim var.</span></label>
+            <button class="button button-primary" type="submit">Sabit yolları kontrol et</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="osint" hidden>
+          <div class="analysis-copy">
+            <h3>OSINT &amp; alan adı sorgusu</h3>
+            <p>Yerleşik DNS kayıt kontrolü her zaman çalışır; dig ve whois varsa ek bilgi sağlar.</p>
+          </div>
+          <form class="scan-form" data-kind="osint">
+            <label for="osint-target">Alan adı</label>
+            <input id="osint-target" name="target" placeholder="example.com" required>
+            <button class="button button-primary" type="submit">Alan adını sorgula</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="privacy" hidden>
+          <div class="analysis-copy">
+            <h3>Gizlilik &amp; tünel durumu</h3>
+            <p>Tor SOCKS portu ve yerel ağ arayüzleri salt-okunur kontrol edilir. Tünel başlatılmaz veya trafik yönlendirilmez.</p>
+          </div>
+          <form class="scan-form" data-kind="privacy">
+            <button class="button button-primary" type="submit">Durum kontrolü yap</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="crypto" hidden>
+          <div class="analysis-copy">
+            <h3>Kriptografi laboratuvarı</h3>
+            <p>Metin SHA-256/SHA-512 özeti veya AES-256-GCM ile yerel olarak şifrelenip çözülebilir.</p>
+          </div>
+          <form class="scan-form" data-kind="crypto">
+            <label>İşlem<select name="action"><option value="hash">SHA-256 + SHA-512</option><option value="identify-hash">Hash türünü tanı (tahmini)</option><option value="hmac">HMAC-SHA-256</option><option value="password">Parola gücü</option><option value="encrypt">AES-256-GCM şifrele</option><option value="decrypt">AES-256-GCM çöz</option></select></label>
+            <label>Metin / şifreli veri<textarea name="text" rows="4" required></textarea></label>
+            <label>Parola (AES işlemlerinde)<input name="password" type="password" autocomplete="new-password"></label>
+            <button class="button button-primary" type="submit">Yerel işlemi çalıştır</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="jwt" hidden>
+          <div class="analysis-copy">
+            <h3>JWT &amp; kodlama analizörü</h3>
+            <p>JWT yalnızca çözümlenir; imza doğrulaması yapılmadığından sonuç güvenilirlik kanıtı değildir.</p>
+          </div>
+          <form class="scan-form" data-kind="jwt">
+            <label>İşlem<select name="action"><option value="decode">JWT çözümle</option><option value="base64-encode">Base64 kodla</option><option value="base64-decode">Base64 çöz</option><option value="hex-encode">Hex kodla</option><option value="hex-decode">Hex çöz</option><option value="url-encode">URL kodla</option><option value="url-decode">URL çöz</option><option value="html-encode">HTML kodla</option><option value="html-decode">HTML çöz</option></select></label>
+            <label>JWT / metin<textarea name="token" rows="4" required></textarea></label>
+            <button class="button button-primary" type="submit">Yerel olarak çözümle</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="file" hidden>
+          <div class="analysis-copy">
+            <h3>Yerel dosya bütünlüğü</h3>
+            <p>Çalışma klasörü içindeki en fazla 10 MiB dosyanın SHA-256, magic-byte ve sınırlı metin göstergeleri incelenir.</p>
+          </div>
+          <form class="scan-form" data-kind="file">
+            <label>Göreli dosya yolu<input name="path" placeholder="logs/sample.txt" required></label>
+            <button class="button button-primary" type="submit">Dosyayı incele</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="sockets" hidden>
+          <div class="analysis-copy">
+            <h3>Yerel soket görünümü</h3>
+            <p>Uygun Linux sistemlerinde /proc/net/tcp ve udp tablolarını salt-okunur biçimde inceler.</p>
+          </div>
+          <form class="scan-form" data-kind="sockets">
+            <p class="muted">Ağ trafiğini yakalamaz, bağlantı engellemez ve root yetkisi istemez.</p>
+            <button class="button button-primary" type="submit">Yerel soketleri listele</button>
+          </form>
+        </section>
+
+        <section class="analysis-panel" data-panel="report" hidden>
+          <div class="analysis-copy">
+            <h3>Raporlar</h3>
+            <p>Her analiz raporunda JSON ve HTML indirme düğmeleri bulunur. En son raporu aşağıdan yeniden indirebilirsiniz.</p>
+          </div>
+          <div class="scan-form">
+            <button class="button button-quiet" type="button" data-latest-report="json">Son JSON raporunu indir</button>
+            <button class="button button-quiet" type="button" data-latest-report="html">Son HTML raporunu indir</button>
+            <p class="muted">Raporlar yalnızca bu AlfSec oturumu süresince bellekte tutulur.</p>
+          </div>
+        </section>
+      </section>
+
+      <section id="results" class="results" aria-live="polite" aria-label="Analiz sonuçları"></section>
+      <footer class="footer">Yalnızca sahibi olduğunuz veya denetleme izniniz bulunan sistemlerde kullanın.</footer>
+    </main>
+  </body>
+</html>
