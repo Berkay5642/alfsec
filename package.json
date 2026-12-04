@@ -1,0 +1,16 @@
+{
+  "name": "alfsec",
+  "version": "11.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "alfsec": "./alfsec.js"
+  },
+  "engines": {
+    "node": ">=18.14"
+  },
+  "scripts": {
+    "start": "node alfsec.js",
+    "test": "node --test"
+  }
+}

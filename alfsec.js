@@ -1,17 +1,31 @@
 #!/usr/bin/env node
-const crypto = require("crypto");
-const net = require("net");
-const tls = require("tls");
-const dns = require("dns").promises;
-const http = require("http");
-const https = require("https");
-const fs = require("fs");
-const os = require("os");
-const path = require("path");
-const readline = require("readline");
-const zlib = require("zlib");
-const { AsyncLocalStorage } = require("async_hooks");
-const { execFile, execFileSync } = require("child_process");
+import crypto from "node:crypto";
+import net from "node:net";
+import tls from "node:tls";
+import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import zlib from "node:zlib";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { execFile, execFileSync } from "node:child_process";
+import {
+  curlHead,
+  inspectEnvironment,
+  inspectPrivacyTools,
+  inspectTools,
+  queryDns,
+  queryWhois,
+  scanWithNmap
+} from "./src/bridges/tool-bridge.js";
+import { createWebReport, exportWebReport } from "./src/core/security-report.js";
+import { isNonPublicAddress } from "./src/security/target.js";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
 
 const KASA_YOLU = path.join(os.homedir(), ".alfsec_kasa.json");
 const _logAls = new AsyncLocalStorage();
@@ -20,21 +34,48 @@ const _logAls = new AsyncLocalStorage();
 function _aracVarMi(cmd) {
   if (!/^[a-zA-Z0-9._-]+$/.test(cmd)) return false;
   const yollar = (process.env.PATH || "").split(path.delimiter);
+  const suffixes = process.platform === "win32"
+    ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";")
+    : [""];
   for (const y of yollar) {
     if (!y) continue;
-    try {
-      const tam = path.join(y, cmd);
-      const st = fs.statSync(tam);
-      if (st.isFile()) {
-        fs.accessSync(tam, fs.constants.X_OK);
-        return true;
+    for (const suffix of suffixes) {
+      try {
+        const tam = path.join(y, `${cmd}${suffix}`);
+        const st = fs.statSync(tam);
+        if (st.isFile()) {
+          if (process.platform === "win32") return true;
+          fs.accessSync(tam, fs.constants.X_OK);
+          return true;
+        }
+      } catch {
+        continue;
       }
-    } catch {}
+    }
   }
   return false;
 }
 
 function _anahtarTuret(parola, salt) { return crypto.scryptSync(parola, salt, 32); }
+
+function _base64Gecerli(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 !== 0) return false;
+  return Buffer.from(value, "base64").toString("base64") === value;
+}
+
+function _kasaOku() {
+  if (!fs.existsSync(KASA_YOLU)) return Object.create(null);
+  const stat = fs.lstatSync(KASA_YOLU);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 5_000_000) {
+    throw new Error("Kasa yolu normal dosya değil veya boyut sınırını aşıyor.");
+  }
+  const parsed = JSON.parse(fs.readFileSync(KASA_YOLU, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length > 1000 ||
+      Object.values(parsed).some(value => !_base64Gecerli(value) || Buffer.byteLength(value, "base64") < 44)) {
+    throw new Error("Kasa JSON şeması geçersiz.");
+  }
+  return Object.assign(Object.create(null), parsed);
+}
 
 function _temizDomain(hedef) {
   let s = String(hedef || "").trim();
@@ -64,27 +105,9 @@ async function _dnsGuvenliCoz(fn, ...args) {
 function _isPrivateHost(hostname) {
   const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
   if (!h) return true;
-  if (h === "localhost" || h === "ip6-localhost" || h === "ip6-loopback") return true;
-  if (h === "0.0.0.0") return true;
-  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const a = Number(v4[1]), b = Number(v4[2]);
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
-  }
-  if (h.includes(":")) {
-    if (h === "::1" || h === "::") return true;
-    if (/^fe80:/i.test(h)) return true;
-    if (/^fc[0-9a-f]{2}:/i.test(h) || /^fd[0-9a-f]{2}:/i.test(h)) return true;
-    if (/^::ffff:127\./i.test(h)) return true;
-    if (/^::ffff:(10|127|169\.254|192\.168|172\.(1[6-9]|2[0-9]|3[01]))/i.test(h)) return true;
-  }
-  return false;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+      h === "ip6-localhost" || h === "ip6-loopback") return true;
+  return net.isIP(h) ? isNonPublicAddress(h) : false;
 }
 
 // === YARDIMCI: HTML kaçış (XSS koruması) ===
@@ -92,42 +115,6 @@ function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
-}
-
-// === YARDIMCI: SOCKS5 (Tor) TCP soketi — fail-closed ===
-function _socks5Socket(proxyHost, proxyPort, hedefHost, hedefPort) {
-  return new Promise((resolve, reject) => {
-    const s = net.connect({ host: proxyHost, port: proxyPort });
-    let stage = 0;
-    const zaman = setTimeout(() => { s.destroy(); reject(new Error("SOCKS5 zaman aşımı")); }, 5000);
-    s.on("error", e => { clearTimeout(zaman); reject(e); });
-    s.on("connect", () => s.write(Buffer.from([0x05, 0x01, 0x00])));
-    s.on("data", buf => {
-      if (stage === 0) {
-        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
-          clearTimeout(zaman); s.destroy();
-          return reject(new Error("SOCKS5 kimlik doğrulama reddedildi"));
-        }
-        stage = 1;
-        const hb = Buffer.from(hedefHost, "utf8");
-        const req = Buffer.concat([
-          Buffer.from([0x05, 0x01, 0x00, 0x03, hb.length]),
-          hb,
-          Buffer.from([(hedefPort >> 8) & 0xff, hedefPort & 0xff])
-        ]);
-        s.write(req);
-      } else if (stage === 1) {
-        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
-          clearTimeout(zaman); s.destroy();
-          return reject(new Error("SOCKS5 bağlantı reddedildi (kod: " + buf[1] + ")"));
-        }
-        clearTimeout(zaman);
-        s.removeAllListeners("data");
-        s.removeAllListeners("error");
-        resolve(s);
-      }
-    });
-  });
 }
 
 // === YARDIMCI: HTTP/HTTPS İstemcisi (Redirect + Gzip/Br + Sert Timeout + SSRF Koruması) ===
@@ -142,30 +129,31 @@ async function _httpGet(url, opts = {}) {
     if (u.protocol !== "http:" && u.protocol !== "https:") {
       throw new Error(`Desteklenmeyen protokol: ${u.protocol}`);
     }
-    const izinVer = process.env.ALFSEC_ALLOW_LOCAL === "1";
-    if (!izinVer && _isPrivateHost(u.hostname)) {
-      throw new Error(`SSRF koruması: özel/yerel ağa istek engellendi (${u.hostname}). Test için ALFSEC_ALLOW_LOCAL=1 ayarlayın.`);
+    if (opts.requireHttps && u.protocol !== "https:") {
+      throw new Error("Güvenli rapor sırasında HTTPS dışına yönlendirme engellendi.");
+    }
+    if (_isPrivateHost(u.hostname)) {
+      throw new Error(`SSRF koruması: özel/yerel ağa istek engellendi (${u.hostname}).`);
     }
     const maxBody = Math.min(Number(opts.maxBody) || 200000, 5000000);
     const timeout = Number(opts.timeout) || 8000;
     const isHttps = u.protocol === "https:";
     const port = Number(u.port) || (isHttps ? 443 : 80);
-    const useTor = process.env.ALFSEC_USE_TOR === "1";
-
-    let socket = null;
-    if (useTor) {
-      try {
-        socket = await _socks5Socket("127.0.0.1", 9050, u.hostname, port);
-      } catch (e) {
-        throw new Error(`Tor modu aktif (ALFSEC_USE_TOR=1) ancak SOCKS5 127.0.0.1:9050 erişilemedi: ${e.message}. Gerçek IP sızıntısı engellendi.`);
-      }
+    if (process.env.ALFSEC_USE_TOR === "1") {
+      throw new Error("Tor üzerinden anonim yönlendirme bu sürümde desteklenmiyor.");
+    }
+    const requestHost = u.hostname.replace(/^\[|\]$/g, "");
+    const pinnedAddresses = await dns.lookup(requestHost, { all: true, verbatim: true });
+    if (!pinnedAddresses.length) throw new Error(`Hedef çözümlenemedi: ${requestHost}`);
+    if (pinnedAddresses.some(({ address }) => isNonPublicAddress(address))) {
+      throw new Error(`SSRF koruması: ${requestHost} özel veya ayrılmış bir IP adresine çözümleniyor.`);
     }
 
     const resObj = await new Promise((resolve, reject) => {
       const mod = isHttps ? https : http;
       const reqOpts = {
         method: opts.method || "GET",
-        hostname: u.hostname,
+        hostname: requestHost,
         port,
         path: (u.pathname || "/") + (u.search || ""),
         headers: {
@@ -173,34 +161,39 @@ async function _httpGet(url, opts = {}) {
           "Accept-Encoding": "gzip, deflate, br",
           ...(opts.headers || {})
         },
-        agent: false
+        agent: false,
+        ...(pinnedAddresses ? {
+          lookup: (_hostname, lookupOptions, callback) => {
+            if (lookupOptions?.all) callback(null, pinnedAddresses);
+            else callback(null, pinnedAddresses[0].address, pinnedAddresses[0].family);
+          }
+        } : {})
       };
 
-      const req = (useTor && socket)
-        ? mod.request({
-            ...reqOpts,
-            createConnection: () => isHttps
-              ? tls.connect({ socket, servername: u.hostname, rejectUnauthorized: true })
-              : socket
-          })
-        : mod.request(reqOpts);
+      const req = mod.request(reqOpts);
 
       const sertZaman = setTimeout(() => { req.destroy(new Error("Zaman aşımı")); }, timeout);
       req.on("error", e => { clearTimeout(sertZaman); reject(e); });
       req.on("response", res => {
         const chunks = [];
         let size = 0, bitti = false;
-        const bitir = () => {
+        const bitir = error => {
           if (bitti) return;
           bitti = true;
           clearTimeout(sertZaman);
+          if (error) {
+            res.destroy();
+            return reject(error);
+          }
           let buf = Buffer.concat(chunks);
           const enc = String(res.headers["content-encoding"] || "").toLowerCase();
           try {
-            if (enc.includes("gzip")) buf = zlib.gunzipSync(buf);
-            else if (enc.includes("deflate")) buf = zlib.inflateSync(buf);
-            else if (enc.includes("br")) buf = zlib.brotliDecompressSync(buf);
-          } catch {}
+            if (enc.includes("gzip")) buf = zlib.gunzipSync(buf, { maxOutputLength: maxBody });
+            else if (enc.includes("deflate")) buf = zlib.inflateSync(buf, { maxOutputLength: maxBody });
+            else if (enc.includes("br")) buf = zlib.brotliDecompressSync(buf, { maxOutputLength: maxBody });
+          } catch (e) {
+            return reject(new Error(`HTTP yanıtı açılamadı: ${e.message}`));
+          }
           resolve({
             status: res.statusCode,
             headers: res.headers,
@@ -210,13 +203,16 @@ async function _httpGet(url, opts = {}) {
           });
         };
         res.on("data", c => {
-          if (size < maxBody) { chunks.push(c); size += c.length; }
-          if (size >= maxBody) res.destroy();
+          size += c.length;
+          if (size > maxBody) return bitir(new Error(`HTTP yanıtı izin verilen ${maxBody} bayt sınırını aştı.`));
+          chunks.push(c);
         });
         res.on("end", bitir);
         res.on("error", bitir);
-        res.on("aborted", bitir);
-        res.on("close", bitir);
+        res.on("aborted", () => bitir(new Error("HTTP yanıtı tamamlanmadan kesildi.")));
+        res.on("close", () => {
+          if (!res.complete) bitir(new Error("HTTP yanıtı tamamlanmadan kapandı."));
+        });
       });
       req.end();
     });
@@ -297,6 +293,20 @@ async function dns_detay(domain) {
   domain = _temizDomain(domain);
   if (!domain) return console.log("[!] Geçerli bir alan adı girin.");
   console.log(`=== TAM DNS KAYIT ANALİZİ: ${domain} ===`);
+  if (inspectTools(["dig"])[0].available) {
+    try {
+      const { records } = await queryDns(domain);
+      console.log(`  • IPv4 (A)     : ${records.A.join(", ") || "Kayıt yok"}`);
+      console.log(`  • IPv6 (AAAA)  : ${records.AAAA.join(", ") || "Kayıt yok"}`);
+      console.log(`  • E-Posta (MX) : ${records.MX.join(", ") || "Kayıt yok"}`);
+      console.log(`  • İsim Sunucu  : ${records.NS.join(", ") || "Kayıt yok"}`);
+      console.log(`  • TXT/SPF      : ${records.TXT.join(" | ") || "Kayıt yok"}`);
+      console.log(`  • DMARC        : ${records.DMARC.join(" | ") || "Kayıt yok"}`);
+      return;
+    } catch (error) {
+      console.log(`[!] dig sorgusu başarısız (${error.message}); yerleşik DNS çözümleyici deneniyor.`);
+    }
+  }
   const [a, aaaa, cname, mx, ns, txt] = await Promise.all([
     _dnsGuvenliCoz(dns.resolve4, domain),
     _dnsGuvenliCoz(dns.resolve6, domain),
@@ -312,19 +322,14 @@ async function dns_detay(domain) {
   console.log(`  • E-Posta (MX) : ${goster(mx, d => d.map(x => `${x.exchange} (${x.priority})`).join(", "))}`);
   console.log(`  • İsim Sunucu  : ${goster(ns, d => d.join(", "))}`);
   console.log(`  • TXT Kayıtları: ${goster(txt, d => d.map(t => t.join("")).join(" | "))}`);
-}
-
-function _whoisTcp(sunucu, sorgu) {
-  return new Promise((resolve, reject) => {
-    const s = net.connect(43, sunucu);
-    let veri = "";
-    s.setTimeout(7000);
-    s.on("connect", () => s.write(sorgu + "\r\n"));
-    s.on("data", c => { veri += c.toString("utf8"); });
-    s.on("end", () => resolve(veri));
-    s.on("timeout", () => { s.destroy(); reject(new Error("WHOIS zaman aşımı")); });
-    s.on("error", reject);
-  });
+  const [spfRes, dmarcRes] = await Promise.all([
+    _dnsGuvenliCoz(dns.resolveTxt, domain),
+    _dnsGuvenliCoz(dns.resolveTxt, `_dmarc.${domain}`)
+  ]);
+  const spf = spfRes.data.flat().join("").match(/v=spf1[^\s]*/i)?.[0];
+  const dmarc = dmarcRes.data.flat().join("").match(/v=DMARC1[^;]*/i)?.[0];
+  console.log(`  • SPF           : ${spf || (spfRes.ok ? "Kayıt yok" : `Sorgulanamadı (${spfRes.hata})`)}`);
+  console.log(`  • DMARC         : ${dmarc || (dmarcRes.ok ? "Kayıt yok" : `Sorgulanamadı (${dmarcRes.hata})`)}`);
 }
 
 async function whois_sorgu(domain) {
@@ -333,33 +338,14 @@ async function whois_sorgu(domain) {
     return console.log("[!] Geçersiz alan adı biçimi.");
   }
   console.log(`=== WHOIS ALAN ADI KİMLİĞİ: ${domain} ===`);
-  let ham = "";
   try {
-    if (_aracVarMi("whois")) {
-      ham = execFileSync("whois", [domain], { encoding: "utf8", timeout: 8000, maxBuffer: 2 * 1024 * 1024 });
+    const report = await queryWhois(domain);
+    if (report.details.length) {
+      report.details.forEach(detail => console.log(`  • ${detail.label.padEnd(20)}: ${detail.value}`));
     } else {
-      const iana = await _whoisTcp("whois.iana.org", domain);
-      const refM = iana.match(/^refer:\s*(\S+)/mi);
-      ham = refM ? await _whoisTcp(refM[1], domain) : iana;
+      console.log("  • WHOIS yanıtında tanınan kayıt alanı bulunamadı.");
     }
-    const eslesmeler = [
-      [/^(registrar|sponsoring registrar|organization name)\s*:\s*(.+)/i, "Kayıt Kuruluşu"],
-      [/^(creation date|created on|created|registered on)\s*:\s*(.+)/i, "Oluşturulma Tarihi"],
-      [/^(registry expiry date|registrar registration expiration date|expiration date|expires on|expiry date|paid-till)\s*:\s*(.+)/i, "Bitiş Tarihi"],
-      [/^(updated date|last updated|changed)\s*:\s*(.+)/i, "Son Güncelleme"],
-      [/^(name server|nserver|nameserver)\s*:\s*(.+)/i, "İsim Sunucusu"]
-    ];
-    let yazilan = 0;
-    for (const s of ham.split(/\r?\n/)) {
-      const t = s.trim();
-      for (const [rx, tr] of eslesmeler) {
-        const m = t.match(rx);
-        if (m) { console.log(`  • ${tr.padEnd(20)}: ${m[2].trim()}`); yazilan++; break; }
-      }
-    }
-    if (!yazilan) {
-      ham.split(/\r?\n/).filter(Boolean).slice(0, 15).forEach(s => console.log(`  ${s}`));
-    }
+    console.log(`  • Açıklama            : ${report.meaning}`);
   } catch (e) {
     console.log(`[!] WHOIS sorgusu başarısız: ${e.message}`);
   }
@@ -466,7 +452,6 @@ async function tam_analiz(domain) {
   await teknoloji_bul(domain); console.log("");
   await ssl_analiz(domain); console.log("");
   await subdomain_bul(domain); console.log("");
-  await nmap_turkce(domain);
   console.log(`\n[✓] '${domain}' için tam kapsamlı OSINT ve güvenlik raporu tamamlandı.`);
 }
 
@@ -474,47 +459,48 @@ async function tam_analiz(domain) {
 // 2. AĞ TEŞHİSİ & TÜRKÇE NMAP (9 MODÜL)
 // ==========================================
 async function guncelle() {
-  const url = "https://raw.githubusercontent.com/Berkay5642/alfsec/main/alfsec.js";
-  const hamHedef = process.argv[1];
-  console.log("[*] GitHub deposundan en güncel AlfSec sürümü kontrol ediliyor...");
-  if (!hamHedef || !fs.existsSync(hamHedef)) {
-    return console.log("[!] Hedef betik yolu tespit edilemedi; güncelleme iptal edildi.");
-  }
-  const hedef = fs.realpathSync(hamHedef);
-  try {
-    const r = await _httpGet(url, { timeout: 15000, maxBody: 5000000 });
-    if (r.status !== 200 || !r.body.includes("ALFSEC") || !r.body.includes("ARAC_HARITASI") || r.body.length < 1000) {
-      return console.log("[!] Güncelleme dosyası doğrulanamadı (HTTP " + r.status + ").");
-    }
-    const gecici = hedef + ".tmp";
-    const yedek = hedef + ".bak";
-    fs.writeFileSync(gecici, r.body, "utf8");
-    try {
-      execFileSync(process.execPath, ["--check", gecici], { timeout: 5000 });
-    } catch {
-      try { fs.unlinkSync(gecici); } catch {}
-      return console.log("[!] İndirilen dosya sözdizimi doğrulamasından geçemedi, güncelleme iptal edildi.");
-    }
-    try { fs.copyFileSync(hedef, yedek); } catch {}
-    fs.renameSync(gecici, hedef);
-    fs.chmodSync(hedef, 0o755);
-    console.log("[✓] AlfSec başarıyla güncellendi! Değişikliklerin aktif olması için aracı yeniden başlatın.");
-    console.log(`    Yedek: ${yedek}`);
-  } catch (e) {
-    console.log("[HATA] Güncelleme başarısız: " + e.message);
-  }
+  console.log("[BİLGİ] İmza doğrulaması olmayan otomatik güncelleme devre dışıdır. Güncellemeleri güvenilir paket/depo süreciyle yapın.");
 }
 
 function sistem_bilgi() {
-  let distro = os.platform();
-  if (process.env.PREFIX && process.env.PREFIX.includes("termux")) {
-    distro = "Android Termux";
-  } else if (fs.existsSync("/etc/os-release")) {
-    const m = fs.readFileSync("/etc/os-release", "utf8").match(/PRETTY_NAME="([^"]+)"/);
-    if (m) distro = m[1];
+  const report = inspectEnvironment();
+  console.log(`=== SİSTEM & ORTAM DURUMU ===\n  • İşletim Sistemi : ${report.platform} (${report.architecture})\n  • Node.js          : ${report.node}`);
+  report.tools.forEach(tool => console.log(`  • ${tool.name.padEnd(8)}: ${tool.available ? "HAZIR" : `YOK — ${tool.install}`}`));
+}
+
+function doktor() {
+  const report = inspectEnvironment();
+  console.log("=== ALFSEC ORTAM DOKTORU ===");
+  console.log(`  • İşletim Sistemi : ${report.platform} (${report.architecture})`);
+  console.log(`  • Node.js          : ${report.node}`);
+  console.log("  • İsteğe bağlı araçlar:");
+  report.tools.forEach(tool => {
+    console.log(`    ${tool.available ? "[HAZIR]" : "[EKSİK]"} ${tool.name}${tool.available ? "" : ` — Kurulum: ${tool.install}`}`);
+  });
+}
+
+async function rapor_disa_aktar(target, format = "json", filename = "") {
+  format = String(format || "json").toLowerCase();
+  if (!["json", "html"].includes(format)) {
+    throw new Error("Rapor biçimi yalnızca json veya html olabilir.");
   }
-  const araclar = ["nmap", "whois", "tor", "curl", "openssl"].map(a => `${a}: ${_aracVarMi(a) ? "HAZIR" : "YOK"}`).join(" | ");
-  console.log(`=== SİSTEM & ORTAM DURUMU ===\n  • İşletim Sistemi : ${distro} (${os.arch()})\n  • Cihaz Adı       : ${os.hostname()}\n  • Dış Araç Desteği: ${araclar}`);
+  const report = await createWebReport(target, (url, options) =>
+    inspectTools(["curl"])[0].available ? curlHead(url) : _httpGet(url, options)
+  );
+  console.log(`=== HTTPS GÜVENLİK DENETİMİ: ${report.target} (HTTP ${report.status}) ===`);
+  report.checks.forEach(check => {
+    console.log(`  ${check.present ? "[VAR]" : "[EKSİK]"} ${check.name}`);
+    if (check.recommendation) console.log(`    Nasıl Kapatılır? ${check.recommendation}`);
+  });
+  console.log(`\nBu Sonuç Ne Anlama Geliyor? ${report.summary.meaning}`);
+  console.log(`Önerilen Güvenlik Adımı: ${report.summary.nextStep}`);
+  if (!filename) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const host = new URL(report.target).hostname.replace(/[^A-Za-z0-9.-]/g, "-");
+    filename = `alfsec-${host}-${stamp}.${format}`;
+  }
+  const saved = exportWebReport(report, filename, format);
+  console.log(`[✓] Rapor kaydedildi: ${saved}`);
 }
 
 function ag_kimlik() {
@@ -552,158 +538,57 @@ async function dis_ip() {
   } catch (e) { console.log(`[!] Dış IP adresi sorgulanamadı: ${e.message}`); }
 }
 
-function tor_kontrol() {
-  return new Promise(resolve => {
-    const s = new net.Socket(); s.setTimeout(1000);
-    s.connect(9050, "127.0.0.1", () => { console.log("[TOR] AKTİF — Yerel Tor SOCKS5 proxy (127.0.0.1:9050) çalışıyor."); s.destroy(); resolve(); });
-    s.on("error", () => { console.log("[TOR] KAPALI — 9050 portu dinlenmiyor."); s.destroy(); resolve(); });
-    s.on("timeout", () => { console.log("[TOR] KAPALI — Zaman aşımı."); s.destroy(); resolve(); });
+async function tor_kontrol() {
+  const status = await inspectPrivacyTools();
+  console.log("=== ANONİMLİK ARAÇLARI DURUMU ===");
+  status.tools.forEach(tool => {
+    console.log(`  • ${tool.name}: ${tool.available ? "YÜKLÜ" : "YOK"}`);
   });
+  console.log(`  • Yerel Tor SOCKS 127.0.0.1:9050: ${status.torProxy ? "BAĞLANTI KABUL EDİYOR" : "KAPALI"}`);
+  console.log(`  • Tor sürümü: ${status.torVersion}`);
+  console.log(`  • WireGuard arayüzleri: ${status.wireGuardInterfaces.join(", ") || (status.wireGuardError || "Aktif arayüz raporlanmadı")}`);
+  console.log(`  • Not: ${status.guidance}`);
 }
 
-async function port_tara(hedef, bas = 1, bit = 100) {
-  hedef = _temizDomain(hedef);
-  const b = Number(bas), sPort = Number(bit);
-  if (!hedef || !Number.isInteger(b) || !Number.isInteger(sPort) || b < 1 || sPort > 65535 || b > sPort) {
-    return console.log("[!] Geçersiz hedef veya port aralığı (1-65535).");
+function onayVarMi(value) {
+  return value === true || String(value || "").trim().toLowerCase() === "--onay";
+}
+
+async function _nmapRaporla(hedef, onay) {
+  const report = await scanWithNmap(hedef, { onay: onayVarMi(onay) });
+  console.log(`=== SINIRLI NMAP DENETİMİ: ${report.target} (${report.hostsInScope} hedef) ===`);
+  if (!report.hosts.length) {
+    console.log("  • Hedef yanıt vermedi veya sonuç raporlanmadı.");
   }
-  let ip = hedef;
-  if (!net.isIP(hedef)) {
-    try { ip = (await dns.lookup(hedef)).address; }
-    catch (e) { return console.log(`[HATA] Hedef çözümlenemedi: ${e.message}`); }
-  }
-  return new Promise(resolve => {
-    console.log(`[*] ${hedef} [${ip}] (${b}-${sPort}) TCP portları taranıyor...`);
-    let aktif = 0, mevcut = b;
-    const aciklar = [];
-    function sonraki() {
-      if (mevcut > sPort && aktif === 0) {
-        aciklar.sort((x, y) => x - y);
-        console.log(`[✓] Tarama bitti. Açık portlar: ${aciklar.length ? aciklar.join(", ") : "Bulunamadı"}`);
-        return resolve();
-      }
-      while (aktif < 40 && mevcut <= sPort) {
-        const p = mevcut++; aktif++;
-        const s = new net.Socket(); s.setTimeout(800);
-        s.connect(p, ip, () => { aciklar.push(p); console.log(`  [+] Port ${p}/TCP -> AÇIK`); s.destroy(); });
-        s.on("error", () => s.destroy());
-        s.on("timeout", () => s.destroy());
-        s.on("close", () => { aktif--; sonraki(); });
-      }
+  for (const host of report.hosts) {
+    console.log(`\n  Hedef: ${host.address}`);
+    if (!host.ports.length) {
+      console.log("    • Bu kontrolde açık port bulunmadı.");
+      continue;
     }
-    sonraki();
-  });
-}
-
-async function nmap_turkce(hedef) {
-  hedef = _temizDomain(hedef);
-  if (!hedef || (!/^[a-zA-Z0-9.-]+$/.test(hedef) && !net.isIP(hedef)) || hedef.length > 253) {
-    return console.log("[!] Geçersiz hedef biçimi (nmap için).");
-  }
-  if (_aracVarMi("nmap")) {
-    console.log(`=== NMAP TÜRKÇE SERVİS & PORT RAPORU: ${hedef} ===`);
-    try {
-      const args = ["-sT", "-Pn", "-sV", "-T4", "--top-ports", "100"];
-      if (net.isIPv6(hedef)) args.unshift("-6");
-      const ham = execFileSync("nmap", [...args, "--", hedef], { encoding: "utf8", timeout: 45000, maxBuffer: 4 * 1024 * 1024 });
-      let acik = 0;
-      for (const s of ham.split(/\r?\n/)) {
-        if (s.includes("Host is up")) console.log(`  • Hedef Durumu : ÇEVRİMİÇİ`);
-        else if (/^\d+\/(tcp|udp)\s+open/.test(s)) {
-          const p = s.trim().split(/\s+/);
-          console.log(`  [+] Port ${p[0].padEnd(10)} | Durum: ${p[1].toUpperCase()} | Servis: ${(p[2] || "bilinmiyor").padEnd(10)} | Sürüm: ${p.slice(3).join(" ") || "Gizli"}`);
-          acik++;
-        }
-      }
-      if (acik === 0) console.log("  [-] İlk 100 yaygın portta açık servis bulunamadı.");
-      return;
-    } catch (e) { console.log(`[!] Nmap hatası (${e.code || e.message}), dahili tarayıcıya geçiliyor...`); }
-  }
-  await port_tara(hedef, 1, 100);
-}
-
-function servis_banner(hedef, port = 80) {
-  return new Promise(resolve => {
-    const host = _temizDomain(hedef);
-    const pNo = Number(port);
-    if (!host || !Number.isInteger(pNo) || pNo < 1 || pNo > 65535) {
-      console.log("[!] Geçersiz hedef veya port."); return resolve();
-    }
-    let bitti = false, veri = "", hataOldu = false;
-    const bitir = () => { if (!bitti) { bitti = true; resolve(); } };
-    const tlsMi = pNo === 443 || pNo === 8443;
-    const s = tlsMi
-      ? tls.connect(pNo, host, { servername: net.isIP(host) ? undefined : host, rejectUnauthorized: false })
-      : net.connect(pNo, host);
-    s.setTimeout(3000);
-    let yazmaTimer = null;
-    s.on(tlsMi ? "secureConnect" : "connect", () => {
-      if (tlsMi || pNo === 80 || pNo === 8080 || pNo === 8000) {
-        s.write(`HEAD / HTTP/1.0\r\nHost: ${host}\r\n\r\n`);
-      } else {
-        yazmaTimer = setTimeout(() => { try { s.write(`HEAD / HTTP/1.0\r\nHost: ${host}\r\n\r\n`); } catch {} }, 600);
-      }
+    host.ports.forEach(port => {
+      const service = [port.service, port.product].filter(Boolean).join(" / ");
+      console.log(`    • ${port.port}/${port.protocol} | ${service} | Risk: ${port.risk}`);
     });
-    s.on("data", d => {
-      if (yazmaTimer) { clearTimeout(yazmaTimer); yazmaTimer = null; }
-      veri += d.toString("utf8");
-      if (veri.length > 4096 || veri.includes("\r\n\r\n")) s.destroy();
-    });
-    s.on("error", e => { hataOldu = true; console.log(`[HATA] ${e.message}`); bitir(); });
-    s.on("timeout", () => { s.destroy(); });
-    s.on("close", () => {
-      if (yazmaTimer) clearTimeout(yazmaTimer);
-      if (veri.trim()) console.log(`=== BANNER (${host}:${pNo}) ===\n${veri.split("\r\n\r\n")[0].trim()}`);
-      else if (!hataOldu && !bitti) console.log("[!] Servis banner verisi döndürmedi.");
-      bitir();
-    });
-  });
+  }
+  console.log(`\nBu Sonuç Ne Anlama Geliyor? ${report.summary}`);
+  console.log(`Önerilen Güvenlik Adımı: ${report.nextStep}`);
 }
 
-function yerel_ag_tara(onek = "192.168.1") {
-  const okt = String(onek || "").trim().split(".").map(Number);
-  if (okt.length !== 3 || okt.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return console.log('[!] Geçersiz ağ öneki. Örnek: yerel_ag_tara("192.168.1")');
-  }
-  const portlar = [80, 443, 22, 445, 53, 8080];
-  return new Promise(resolve => {
-    console.log(`[*] ${onek}.1 - ${onek}.254 yerel ağı taranıyor (çoklu port probe)...`);
-    let aktif = 0, ipNo = 1;
-    const bulunanlar = new Map();
-    function denePort(ip, idx, cb) {
-      if (idx >= portlar.length) return cb();
-      const s = new net.Socket();
-      s.setTimeout(500);
-      s.connect(portlar[idx], ip, () => {
-        bulunanlar.set(ip, `Port ${portlar[idx]} açık`);
-        s.destroy(); cb();
-      });
-      s.on("error", err => {
-        s.destroy();
-        if (err.code === "ECONNREFUSED") {
-          bulunanlar.set(ip, "Çevrimiçi (RST yanıtı)");
-          return cb();
-        }
-        denePort(ip, idx + 1, cb);
-      });
-      s.on("timeout", () => { s.destroy(); denePort(ip, idx + 1, cb); });
-    }
-    function sonraki() {
-      if (ipNo > 254 && aktif === 0) {
-        console.log(`[✓] Yerel ağ taraması bitti. ${bulunanlar.size} aktif cihaz bulundu.`);
-        return resolve();
-      }
-      while (aktif < 25 && ipNo <= 254) {
-        const ip = `${onek}.${ipNo++}`;
-        aktif++;
-        denePort(ip, 0, () => {
-          if (bulunanlar.has(ip)) console.log(`  [+] Aktif Cihaz: ${ip} (${bulunanlar.get(ip)})`);
-          aktif--; sonraki();
-        });
-      }
-    }
-    sonraki();
-  });
+async function port_tara(hedef, onay) {
+  return _nmapRaporla(hedef, onay);
+}
+
+async function nmap_turkce(hedef, onay) {
+  return _nmapRaporla(hedef, onay);
+}
+
+async function servis_banner(hedef, onay) {
+  return _nmapRaporla(hedef, onay);
+}
+
+async function yerel_ag_tara(hedef, onay) {
+  return _nmapRaporla(hedef, onay);
 }
 
 // ==========================================
@@ -846,6 +731,7 @@ function sifrele(metin, parola) {
 function coz(b64, parola) {
   if (!b64 || !parola) return console.log('[!] Kullanım: coz("sifreli_base64", "parola")');
   try {
+    if (!_base64Gecerli(String(b64))) throw new Error("geçersiz Base64");
     const raw = Buffer.from(String(b64), "base64");
     if (raw.length < 44) throw new Error("şifreli veri çok kısa");
     const salt = raw.subarray(0, 16);
@@ -938,24 +824,34 @@ function kasa_ekle(etiket, veri, parola) {
   if (!etiket || veri === undefined || !parola) {
     return console.log('[!] Kullanım: kasa_ekle("etiket", "veri", "parola")');
   }
-  let kasa = {};
-  if (fs.existsSync(KASA_YOLU)) {
-    try { kasa = JSON.parse(fs.readFileSync(KASA_YOLU, "utf8")); }
-    catch { return console.log("[!] Kasa dosyası bozulmuş, üzerine yazma engellendi."); }
-  }
+  let kasa;
+  try { kasa = _kasaOku(); }
+  catch (error) { return console.log(`[!] Kasa okunamadı; üzerine yazma engellendi (${error.message}).`); }
   const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", _anahtarTuret(String(parola), salt), iv);
   const enc = Buffer.concat([cipher.update(String(veri), "utf8"), cipher.final()]);
-  kasa[etiket] = Buffer.concat([salt, iv, cipher.getAuthTag(), enc]).toString("base64");
-  fs.writeFileSync(KASA_YOLU, JSON.stringify(kasa, null, 2), { mode: 0o600 });
+  Object.defineProperty(kasa, String(etiket), {
+    value: Buffer.concat([salt, iv, cipher.getAuthTag(), enc]).toString("base64"),
+    enumerable: true,
+    configurable: true,
+    writable: true
+  });
+  const temporary = `${KASA_YOLU}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(kasa, null, 2), { mode: 0o600, flag: "wx" });
+    fs.renameSync(temporary, KASA_YOLU);
+    if (process.platform !== "win32") fs.chmodSync(KASA_YOLU, 0o600);
+  } finally {
+    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+  }
   console.log(`[KASA] '${etiket}' AES-256-GCM ile şifrelenip kaydedildi.`);
 }
 
 function kasa_oku(etiket, parola) {
   if (!fs.existsSync(KASA_YOLU)) return console.log("[KASA] Henüz kayıtlı bir kasa yok.");
   let kasa;
-  try { kasa = JSON.parse(fs.readFileSync(KASA_YOLU, "utf8")); }
-  catch { return console.log("[!] Kasa dosyası okunamadı veya bozuk."); }
+  try { kasa = _kasaOku(); }
+  catch (error) { return console.log(`[!] Kasa okunamadı veya bozuk: ${error.message}`); }
   if (!etiket) {
     const anahtarlar = Object.keys(kasa);
     return console.log(`[KASA] Kayıtlı etiketler (${anahtarlar.length}): ${anahtarlar.join(", ") || "Yok"}`);
@@ -1289,33 +1185,7 @@ function alt_ag_hesapla(cidrGirdi) {
 }
 
 async function guvenlik_acigi_tarama(domain) {
-  domain = _temizDomain(domain);
-  if (!domain) return console.log("[!] Geçerli bir alan adı girin.");
-  const kritikYollar = [
-    ["/.git/HEAD", "Açık Git deposu (Kaynak kod sızıntısı riski)", r => /^ref:\s*refs\/|^[0-9a-f]{40}/i.test(r.body.trim())],
-    ["/.env", "Ortam değişkenleri dosyası (API anahtarı / şifre sızıntısı riski)", r => !/<html|<body|<!doctype/i.test(r.body) && /^[A-Z0-9_]{2,}=/m.test(r.body)],
-    ["/backup.zip", "Yedek arşiv dosyası", r => /zip|octet-stream/i.test(r.headers["content-type"] || "") || r.body.startsWith("PK")],
-    ["/db.sql", "Veritabanı dökümü", r => !/<html/i.test(r.body) && /(CREATE TABLE|INSERT INTO|mysqldump|PostgreSQL)/i.test(r.body)],
-    ["/phpinfo.php", "PHP yapılandırma bilgi sayfası", r => /PHP Version|phpinfo\(\)/i.test(r.body)],
-    ["/server-status", "Apache sunucu durum paneli", r => /Apache Server Status|Total accesses:/i.test(r.body)],
-    ["/admin", "Yönetim paneli giriş yolu", r => /type=["']password["']|admin|yönetim|login/i.test(r.body)],
-    ["/wp-config.php.bak", "WordPress yedek yapılandırma dosyası", r => /DB_NAME|DB_PASSWORD|<\?php/i.test(r.body)]
-  ];
-  console.log(`=== HASSAS DOSYA & YÜZEY TARAMASI: ${domain} ===`);
-  let bulgu = 0, hata = 0;
-  for (const [yolEk, aciklama, dogrula] of kritikYollar) {
-    try {
-      const r = await _httpGet(`https://${domain}${yolEk}`, { maxBody: 30000, followRedirects: true });
-      if (r.status === 200 && dogrula(r)) {
-        console.log(`  [KRİTİK/AÇIK] ${yolEk.padEnd(20)} -> HTTP 200 | ${aciklama}`);
-        bulgu++;
-      } else if (r.status === 403) {
-        console.log(`  [KISITLI]     ${yolEk.padEnd(20)} -> HTTP 403 | ${aciklama}`);
-      }
-    } catch { hata++; }
-  }
-  if (hata === kritikYollar.length) return console.log("[HATA] Hedefe hiç erişilemedi; tarama sonuçsuz.");
-  console.log(`[✓] Tarama tamamlandı. Doğrulanmış açık kritik yol sayısı: ${bulgu} (Ağ hatası: ${hata})`);
+  console.log("[BİLGİ] Uzak hedeflerde hassas dosya/yol taraması bu sürümde devre dışıdır.");
 }
 
 async function baslik_analiz(domain) {
@@ -1582,43 +1452,7 @@ async function csrf_denetle(url) {
 }
 
 async function acik_yonlendirme(url) {
-  const hedef = String(url || "").trim();
-  if (!hedef) return console.log('[!] Test edilecek URL girin. Örnek: acik_yonlendirme("https://site.com/redirect?url=x")');
-  const tam = /^https?:\/\//i.test(hedef) ? hedef : "https://" + hedef;
-  console.log(`=== AÇIK YÖNLENDİRME (OPEN REDIRECT) TESTİ ===`);
-  let u;
-  try { u = new URL(tam); } catch { return console.log("[!] Geçersiz URL biçimi."); }
-  if (!/^https?:$/.test(u.protocol)) return console.log("[!] Yalnızca HTTP/HTTPS desteklenir.");
-  const testHost = "example.org";
-  const testHedef = `https://${testHost}/alfsec-open-redirect-test`;
-  const parametreler = ["url", "next", "redirect", "redirect_url", "redirect_uri", "return", "returnUrl", "return_url", "return_to", "target", "dest", "destination", "continue", "goto", "redir", "r", "u"];
-  const adaylar = [...new Set([...u.searchParams.keys(), ...parametreler])];
-  const anaKok = u.hostname.split(".").slice(-2).join(".");
-  console.log(`Temel URL: ${u.origin}${u.pathname}`);
-  console.log(`Denenecek parametre sayısı: ${adaylar.length}\n`);
-  let bulunan = 0, denenen = 0, hatalar = 0;
-  for (const p of adaylar) {
-    const deneme = new URL(tam);
-    deneme.searchParams.set(p, testHedef);
-    try {
-      const r = await _httpGet(deneme.toString(), { maxBody: 50000, timeout: 6000, followRedirects: false });
-      denenen++;
-      const loc = r.headers?.location;
-      if (r.status >= 300 && r.status < 400 && loc) {
-        let locUrl;
-        try { locUrl = new URL(loc, u.origin); } catch { continue; }
-        if (locUrl.hostname === testHost || locUrl.hostname.endsWith("." + testHost)) {
-          console.log(`  🚨 [AÇIK] ?${p}= -> HTTP ${r.status} -> ${loc}`);
-          bulunan++;
-        } else if (locUrl.hostname !== u.hostname && !locUrl.hostname.endsWith("." + anaKok)) {
-          console.log(`  ⚠️ [HARİCİ] ?${p}= -> ${loc}`);
-        }
-      }
-    } catch { hatalar++; }
-  }
-  if (denenen === 0) return console.log(`[HATA] Hiçbir istek gönderilemedi (${hatalar} ağ/SSRF hatası).`);
-  console.log(`\n[✓] Test bitti (${denenen}/${adaylar.length} istek atıldı, ${hatalar} hata). Açık yönlendirme sinyali: ${bulunan}`);
-  if (bulunan > 0) console.log("  ↳ Not: Bu zafiyet oltalama kampanyalarında kullanılabilir. Sunucu tarafında allowlist uygulanmalıdır.");
+  console.log("[BİLGİ] Uzak hedeflerde aktif yönlendirme testi bu sürümde devre dışıdır.");
 }
 
 const ORNEK_DOSYA = fs.existsSync(process.argv[1] || "") ? process.argv[1] : "alfsec.js";
@@ -1633,11 +1467,11 @@ const MODULLER = [
   ["İleri Web Güvenliği Testleri (3 Modül)", [
     ["sertifika_zincir(\"ornek.com\")", "Sunucu sertifikasının tam zincirini, güvenilirliğini ve SAN listesini çıkarır.", "sertifika_zincir(\"github.com\")"],
     ["csrf_denetle(\"https://site.com/form\")", "Formlarda ve meta etiketlerinde CSRF token alanı olup olmadığını denetler.", "csrf_denetle(\"https://github.com/login\")"],
-    ["acik_yonlendirme(\"https://site.com/r?url=...\")", "URL parametrelerinde açık yönlendirme (Open Redirect) zafiyetini test eder.", "acik_yonlendirme(\"https://github.com/login?return_to=x\")"]
+    ["acik_yonlendirme(\"https://site.com/r?url=...\")", "Aktif uzak hedef testi güvenli sürümde devre dışıdır.", "acik_yonlendirme(\"https://example.com/\")"]
   ]],
   ["Ağ Mimarisi & Yüzey Analizi (5 Modül)", [
     ["alt_ag_hesapla(\"192.168.45.142/26\")", "CIDR bloğunun ağ, broadcast, ilk/son IP ve host kapasitesini hesaplar.", "alt_ag_hesapla(\"192.168.45.142/26\")"],
-    ["guvenlik_acigi_tarama(\"ornek.com\")", ".git, .env, yedek ve kritik yolların dışa açık olup olmadığını içerik doğrulamalı tarar.", "guvenlik_acigi_tarama(\"github.com\")"],
+    ["guvenlik_acigi_tarama(\"ornek.com\")", "Uzak hedeflerde hassas dosya/yol taraması güvenli sürümde devre dışıdır.", "guvenlik_acigi_tarama(\"example.com\")"],
     ["baslik_analiz(\"ornek.com\")", "HTTP yanıt başlıklarını bilgi sızıntısı ve güvenlik açısından inceler.", "baslik_analiz(\"github.com\")"],
     ["toplu_hedef_tara(\"site1.com,site2.com\")", "Birden fazla hedefi tek seferde HTTP durum ve kalkan açısından özetler.", "toplu_hedef_tara(\"example.com,github.com\")"],
     ["url_coz(\"url\")", "Kodlanmış URL'leri çözer, alan adını, yolu ve parametreleri ayrıştırır.", "url_coz(\"https%3A%2F%2Fgithub.com%2FBerkay5642%2Falfsec%3Fref%3Dv10.5\")"]
@@ -1649,7 +1483,7 @@ const MODULLER = [
     ["rapor_olustur(\"ornek.com\")", "Denetim sonuçlarını şık tasarımlı bir HTML güvenlik raporuna dönüştürür.", "rapor_olustur(\"github.com\")"]
   ]],
   ["Pasif OSINT & İstihbarat (10 Modül)", [
-    ["tam_analiz(\"ornek.com\")", "DNS, Web Kalkanı, Teknoloji, SSL, Subdomain ve Nmap taramasını birleştirir.", "tam_analiz(\"example.com\")"],
+    ["tam_analiz(\"ornek.com\")", "DNS, web başlıkları, TLS ve sertifika kayıtlarını birleştirir; aktif tarama yapmaz.", "tam_analiz(\"example.com\")"],
     ["kullanici_ara(\"kullanici\")", "12 popüler platformda içerik doğrulamalı kullanıcı profil izi tarar.", "kullanici_ara(\"torvalds\")"],
     ["eposta_denetle(\"mail@site.com\")", "E-posta alan adının MX, SPF ve DMARC güvenlik kayıtlarını doğrular.", "eposta_denetle(\"info@github.com\")"],
     ["dns_detay(\"ornek.com\")", "A, AAAA, CNAME, MX, NS ve TXT kayıtlarının tamamını döker.", "dns_detay(\"google.com\")"],
@@ -1661,15 +1495,15 @@ const MODULLER = [
     ["telefon_bilgi(\"+905551234567\")", "Telefon numarasının ülke bölgesi ve E.164 format analizini yapar.", "telefon_bilgi(\"+905551234567\")"]
   ]],
   ["Ağ Teşhisi & Türkçe Nmap (9 Modül)", [
-    ["nmap_turkce(\"hedef\")", "Sistemdeki Nmap'i çalıştırıp açık portları ve sürümleri Türkçe raporlar.", "nmap_turkce(\"127.0.0.1\")"],
-    ["port_tara(\"hedef\", 1, 100)", "Dahili Node.js motoruyla hızlı TCP port taraması yapar.", "port_tara(\"127.0.0.1\", 1, 100)"],
-    ["yerel_ag_tara(\"192.168.1\")", "Yerel ağınızdaki aktif cihazları çoklu port taramasıyla bulur.", "yerel_ag_tara(\"192.168.1\")"],
-    ["servis_banner(\"hedef\", 80)", "Açık porttaki servisin kimlik (banner) bilgisini okur.", "servis_banner(\"example.com\", 80)"],
+    ["nmap_turkce(\"192.168.1.1\", \"--onay\")", "Yalnızca onaylı özel/yerel hedefte sınırlı Nmap kontrolü yapar.", "nmap_turkce(\"192.168.1.1\", \"--onay\")"],
+    ["port_tara(\"192.168.1.1\", \"--onay\")", "Özel/yerel tek hedefte ilk 20 yaygın portu kontrol eder; --onay zorunludur.", "port_tara(\"192.168.1.1\", \"--onay\")"],
+    ["yerel_ag_tara(\"192.168.1.0/28\", \"--onay\")", "En çok 16 adresli özel IPv4 CIDR aralığını onayla kontrol eder.", "yerel_ag_tara(\"192.168.1.0/28\", \"--onay\")"],
+    ["servis_banner(\"192.168.1.1\", \"--onay\")", "Onaylı özel/yerel tek hedefte sınırlı servis tespiti yapar.", "servis_banner(\"192.168.1.1\", \"--onay\")"],
     ["ag_kimlik()", "Cihazın yerel IP adreslerini ve MAC bilgilerini gösterir.", "ag_kimlik()"],
     ["dis_ip()", "İnternete çıktığınız güncel genel IP adresini gösterir.", "dis_ip()"],
     ["tor_kontrol()", "Yerel Tor proxy servisinin (9050) aktif olup olmadığını denetler.", "tor_kontrol()"],
     ["sistem_bilgi()", "İşletim sistemini ve kurulu güvenlik araçlarını denetler.", "sistem_bilgi()"],
-    ["guncelle()", "GitHub deposundan AlfSec'in en son sürümünü otomatik indirip kurar.", "guncelle()"]
+    ["guncelle()", "İmza doğrulaması olmayan otomatik güncelleme devre dışıdır.", "guncelle()"]
   ]],
   ["Web Güvenliği & SSL Denetimi (7 Modül)", [
     ["web_denetle(\"ornek.com\")", "HSTS, CSP, Clickjacking, MIME ve Referrer kalkanlarını denetler.", "web_denetle(\"github.com\")"],
@@ -1699,6 +1533,10 @@ const MODULLER = [
     ["dosya_tipi(\"dosya_yolu\")", "Sihirli baytlardan (Magic Bytes) dosyanın gerçek türünü bulur.", `dosya_tipi(${JSON.stringify(ORNEK_DOSYA)})`],
     ["metin_ayikla(\"dosya_yolu\")", "İkili dosyaların içindeki okunabilir dizeleri akışla ayıklar.", `metin_ayikla(${JSON.stringify(ORNEK_DOSYA)})`],
     ["log_analiz(\"log_yolu\")", "Log dosyasındaki HTTP durum kodlarını ve yoğun IP adreslerini özetler.", `log_analiz(${JSON.stringify(ORNEK_DOSYA)})`]
+  ]],
+  ["Güvenli Hızlı İşlemler", [
+    ["doktor()", "Ortamı ve isteğe bağlı araçları kontrol eder; eksikler için kurulum komutu önerir.", "doktor()"],
+    ["rapor_disa_aktar(\"example.com\", \"json\")", "HTTPS güvenlik başlıklarını denetler ve temiz JSON/HTML raporu dışa aktarır.", "rapor_disa_aktar(\"example.com\", \"json\")"]
   ]]
 ];
 
@@ -1710,7 +1548,7 @@ const ARAC_HARITASI = {
   nmap_turkce, port_tara, yerel_ag_tara, servis_banner, ag_kimlik, dis_ip, tor_kontrol, sistem_bilgi, guncelle,
   web_denetle, ssl_analiz, teknoloji_bul, robots_oku, cerez_denetle, link_cikar, http_metotlar,
   sifrele, coz, ozetle, base64_kodla, base64_coz, hex_kodla, hex_coz, jwt_coz, sifre_uret, parola_guc, kasa_ekle, kasa_oku,
-  dosya_hash, dosya_tipi, metin_ayikla, log_analiz
+  dosya_hash, dosya_tipi, metin_ayikla, log_analiz, doktor, rapor_disa_aktar
 };
 
 function _argumanAyir(str) {
@@ -1749,6 +1587,9 @@ async function satirIsle(satir) {
     console.log("\n▶ Sistem Komutları:");
     console.log("  • tui                                  : Etkileşimli menü modu (TUI)");
     console.log("  • gui                                  : Web GUI (http://127.0.0.1:8080)");
+    console.log("  • alfsec denetle <alan-adı> [json|html] : HTTPS başlık denetimi ve rapor");
+    console.log("  • alfsec doktor                         : Ortam ve araç denetimi");
+    console.log("  • alfsec tara <özel-IP> --onay          : Sınırlı yerel Nmap kontrolü");
     console.log("  • cikis / exit                         : Programdan çık");
     return;
   }
@@ -1810,7 +1651,19 @@ function guiBaslat() {
     if (store) store.push(a.join(" "));
     else origLog(...a);
   };
-  const docsJson = JSON.stringify(MODULLER).replace(/</g, "\\u003c");
+  const guiCommands = new Set([
+    "doktor", "rapor_disa_aktar", "dns_detay", "dns_guvenlik", "eposta_denetle",
+    "web_denetle", "ssl_analiz", "baslik_analiz", "guvenlik_karnesi",
+    "sertifika_zincir", "ag_kimlik", "sistem_bilgi", "tor_kontrol", "port_rehberi",
+    "metin_temizle_analiz", "ozet_karsilastir", "sifrele", "coz", "ozetle",
+    "base64_kodla", "base64_coz", "hex_kodla", "hex_coz", "jwt_coz",
+    "sifre_uret", "parola_guc"
+  ]);
+  const guiModules = MODULLER.map(([category, entries]) => [
+    category,
+    entries.filter(([command]) => guiCommands.has(command.match(/^([a-z0-9_]+)/i)?.[1]))
+  ]).filter(([, entries]) => entries.length);
+  const docsJson = JSON.stringify(guiModules).replace(/</g, "\\u003c");
   const HTML = `<!DOCTYPE html><html lang="tr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>AlfSec v10.5 — Türkçe OSINT & Pentest Paneli</title>
   <style>body{background:#090d16;color:#e2e8f0;font-family:system-ui,sans-serif;margin:0;padding:14px}
@@ -1820,13 +1673,15 @@ function guiBaslat() {
   button.alt{background:#1e293b;color:#38bdf8;border:1px solid #334155}
   pre{background:#05080f;border:1px solid #1e293b;color:#22c55e;padding:12px;border-radius:8px;min-height:150px;white-space:pre-wrap;font-size:12px}</style></head>
   <body><h2>🛡️ AlfSec v10.5 — Türkçe Siber Güvenlik & OSINT Merkezi</h2>
-  <div class="kart"><input id="c" value='tam_analiz("example.com")'><button onclick="calistir(document.getElementById('c').value)">Komutu Çalıştır</button>
-  <button class="alt" onclick="calistir('sistem_bilgi()')">Sistem Durumu</button><button class="alt" onclick="calistir('dis_ip()')">Dış IP</button></div>
+  <div class="kart"><input id="c" value='doktor()'><button id="run">Komutu Çalıştır</button>
+  <button class="alt" id="system">Sistem Durumu</button></div>
   <div class="kart"><pre id="o">Hazır. Aşağıdaki kategorilerden bir modül seçip tek tıkla Türkçe rapor alabilirsiniz.</pre></div>
   <div id="moduller"></div>
-  <script>const M=${docsJson};
+  <script nonce="__CSP_NONCE__">const M=${docsJson};const CSRF_TOKEN=__CSRF_TOKEN__;
   function escHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-  async function calistir(cmd){document.getElementById('c').value=cmd;document.getElementById('o').textContent='⏳ Çalıştırılıyor: '+cmd+'...';const r=await fetch('/run?c='+encodeURIComponent(cmd));document.getElementById('o').textContent=await r.text();}
+  async function calistir(cmd){document.getElementById('c').value=cmd;document.getElementById('o').textContent='⏳ Çalıştırılıyor: '+cmd+'...';try{const r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json','X-AlfSec-Token':CSRF_TOKEN},body:JSON.stringify({command:cmd})});document.getElementById('o').textContent=await r.text();}catch(e){document.getElementById('o').textContent='[HATA] İstek tamamlanamadı: '+e.message;}}
+  document.getElementById('run').addEventListener('click',()=>calistir(document.getElementById('c').value));
+  document.getElementById('system').addEventListener('click',()=>calistir('doktor()'));
   const alan=document.getElementById('moduller');
   M.forEach(([kat,list])=>{
     const kart=document.createElement('div');kart.className='kart';
@@ -1836,36 +1691,115 @@ function guiBaslat() {
       row.style.cssText='padding:6px 0;border-bottom:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;gap:8px';
       row.innerHTML='<div><b style="color:#22c55e;font-family:monospace">'+escHtml(cmd)+'</b><div style="font-size:12px;color:#94a3b8">'+escHtml(acik)+'</div></div>';
       const btn=document.createElement('button');btn.className='alt';btn.textContent='Çalıştır';
-      btn.onclick=()=>calistir(ornek);
+      btn.addEventListener('click',()=>calistir(ornek));
       row.appendChild(btn);kart.appendChild(row);
     });
     alan.appendChild(kart);
   });</script></body></html>`;
 
-  const sunucu = http.createServer(async (req, res) => {
-    const u = new URL(req.url, "http://localhost");
-    if (u.pathname === "/") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); return res.end(HTML); }
-    if (u.pathname === "/run") {
+  const tokens = new Map();
+  const requestCounts = new Map();
+  const setSecurityHeaders = (res, nonce = "") => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", nonce
+      ? `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+      : "default-src 'none'; frame-ancestors 'none'");
+  };
+  const send = (res, status, body, type = "text/plain; charset=utf-8", nonce = "") => {
+    setSecurityHeaders(res, nonce);
+    res.writeHead(status, { "Content-Type": type });
+    res.end(body);
+  };
+
+  const handleRequest = async (req, res) => {
+    if (req.headers.host !== "127.0.0.1:8080") return send(res, 400, "Invalid Host");
+    const u = new URL(req.url, "http://127.0.0.1:8080");
+    if (req.method === "GET" && u.pathname === "/") {
+      const nonce = crypto.randomBytes(18).toString("base64");
+      const token = crypto.randomBytes(32).toString("base64url");
+      tokens.set(token, Date.now() + 30 * 60 * 1000);
+      while (tokens.size > 128) tokens.delete(tokens.keys().next().value);
+      const page = HTML.replace("__CSP_NONCE__", nonce).replace("__CSRF_TOKEN__", JSON.stringify(token));
+      return send(res, 200, page, "text/html; charset=utf-8", nonce);
+    }
+    if (req.method === "POST" && u.pathname === "/run") {
+      if (req.headers.origin && req.headers.origin !== "http://127.0.0.1:8080") {
+        return send(res, 403, "Origin rejected");
+      }
+      const now = Date.now();
+      const client = req.socket.remoteAddress || "unknown";
+      const limits = requestCounts.get(client) || { start: now, count: 0 };
+      if (now - limits.start >= 60_000) {
+        limits.start = now;
+        limits.count = 0;
+      }
+      limits.count++;
+      requestCounts.set(client, limits);
+      if (limits.count > 30) return send(res, 429, "Too many requests");
+      const submittedToken = String(req.headers["x-alfsec-token"] || "");
+      const expiresAt = tokens.get(submittedToken);
+      if (!expiresAt || expiresAt < now || submittedToken.length !== 43) {
+        return send(res, 403, "Token rejected");
+      }
+      if (!String(req.headers["content-type"] || "").startsWith("application/json")) {
+        return send(res, 415, "JSON required");
+      }
+      let raw = "";
+      try {
+        for await (const chunk of req) {
+          raw += chunk.toString("utf8");
+          if (Buffer.byteLength(raw) > 4096) return send(res, 413, "Request too large");
+        }
+      } catch {
+        return send(res, 400, "Invalid request");
+      }
+      let body;
+      try { body = JSON.parse(raw); }
+      catch { return send(res, 400, "Invalid JSON"); }
+      const command = typeof body?.command === "string" ? body.command : "";
+      const commandName = command.match(/^([a-z0-9_]+)\s*\(/i)?.[1];
+      if (!commandName || !guiCommands.has(commandName)) return send(res, 403, "Command is not available in the local GUI");
       const satirlar = [];
       await _logAls.run(satirlar, async () => {
         try {
-          await satirIsle(u.searchParams.get("c") || "");
+          await satirIsle(command);
         } catch (e) {
           satirlar.push("[HATA] " + (e?.message || String(e)));
         }
       });
-      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end(satirlar.join("\n") || "[✓] Tamamlandı.");
+      return send(res, 200, satirlar.join("\n") || "[✓] Tamamlandı.");
     }
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); res.end("Not Found");
+    return send(res, 404, "Not Found");
+  };
+  const sunucu = http.createServer((req, res) => {
+    handleRequest(req, res).catch(error => {
+      origLog(`[HATA] GUI isteği işlenemedi: ${error.message}`);
+      if (res.headersSent) res.destroy(error);
+      else send(res, 500, "Internal Server Error");
+    });
   });
   sunucu.on("error", e => { origLog(`[HATA] GUI sunucusu başlatılamadı: ${e.message}`); process.exit(1); });
   sunucu.listen(8080, "127.0.0.1", () => {
     origLog("[*] AlfSec v10.5 Web GUI hazır: http://127.0.0.1:8080");
-    const opener = _aracVarMi("termux-open-url") ? "termux-open-url" : (_aracVarMi("xdg-open") ? "xdg-open" : null);
+    const url = "http://127.0.0.1:8080";
+    const opener = process.platform === "win32"
+      ? (_aracVarMi("rundll32.exe") ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]] : null)
+      : process.platform === "darwin"
+        ? (_aracVarMi("open") ? ["open", [url]] : null)
+        : _aracVarMi("termux-open-url")
+          ? ["termux-open-url", [url]]
+          : (_aracVarMi("xdg-open") ? ["xdg-open", [url]] : null);
     if (opener) {
-      const p = execFile(opener, ["http://127.0.0.1:8080"]);
-      p.on("error", () => {});
+      const child = execFile(opener[0], opener[1]);
+      child.on("error", error => origLog(`[!] Tarayıcı otomatik açılamadı: ${error.message}`));
+      child.on("exit", code => {
+        if (code !== 0) origLog(`[!] Tarayıcı açıcı ${code ?? "sinyal"} koduyla sonlandı.`);
+      });
+    } else {
+      origLog("[!] Otomatik tarayıcı açıcı bulunamadı; URL'yi kendiniz açabilirsiniz.");
     }
   });
 }
@@ -1874,7 +1808,7 @@ function replBaslat() {
   console.log("=== ALFSEC v10.5 — TÜRKÇE SİBER GÜVENLİK KONSOLU ('yardim' | 'tui' | 'gui' | 'cikis') ===");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: "\nalfsec> " });
   rl.prompt();
-  rl.on("line", async line => {
+  const handleLine = async line => {
     const g = line.trim();
     const alt = g.toLowerCase();
     if (["cikis", "exit"].includes(alt)) process.exit(0);
@@ -1884,34 +1818,65 @@ function replBaslat() {
       if (await tuiBaslat() === "cli") return replBaslat();
       return;
     }
-    await satirIsle(g);
-    rl.prompt();
+    try {
+      await satirIsle(g);
+    } catch (error) {
+      console.log(`[HATA] Komut başarısız: ${error.message}`);
+    } finally {
+      if (!rl.closed) rl.prompt();
+    }
+  };
+  rl.on("line", line => {
+    handleLine(line).catch(error => {
+      console.log(`[HATA] REPL isteği işlenemedi: ${error.message}`);
+      if (!rl.closed) rl.prompt();
+    });
   });
 }
 
-(async () => {
+async function main() {
   const args = process.argv.slice(2);
   if (args[0] === "gui") return guiBaslat();
   if (args[0] === "tui") { if (await tuiBaslat() !== "cli") return; }
   if (["--help", "-h", "help", "yardim"].includes(args[0])) { await satirIsle("yardim"); return; }
+  if (["doktor", "doctor"].includes(args[0])) return doktor();
+  if (args[0] === "tara") {
+    if (!args[1] || args.length > 3 || (args[2] && args[2] !== "--onay")) {
+      console.log("Kullanım: alfsec tara <localhost|özel-IP|özel-CIDR-/28..32> --onay");
+      return;
+    }
+    return nmap_turkce(args[1], args[2]);
+  }
+  if (args[0] === "denetle") {
+    if (!args[1] || args.length > 4) {
+      console.log("Kullanım: alfsec denetle <alan-adı> [json|html] [rapor-dosyası]");
+      return;
+    }
+    return rapor_disa_aktar(args[1], args[2] || "json", args[3] || "");
+  }
+  if (args[0] === "port-tara") {
+    if (!args[1] || args.length > 3 || (args[2] && args[2] !== "--onay")) {
+      console.log("Kullanım: alfsec port-tara <localhost|özel-IP> --onay");
+      return;
+    }
+    return port_tara(args[1], args[2]);
+  }
   if (args[0] === "-c" && args[1]) return await satirIsle(args.slice(1).join(" "));
   if (args[0] && !args[0].startsWith("-")) return await satirIsle(args.join(" "));
   replBaslat();
+}
+
+const invokedAsScript = (() => {
+  try {
+    return Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return false;
+  }
 })();
 
-if (typeof port_rehberi !== "undefined") global.port_rehberi = port_rehberi;
-if (typeof dns_guvenlik !== "undefined") global.dns_guvenlik = dns_guvenlik;
-if (typeof metin_temizle_analiz !== "undefined") global.metin_temizle_analiz = metin_temizle_analiz;
-if (typeof ozet_karsilastir !== "undefined") global.ozet_karsilastir = ozet_karsilastir;
-if (typeof guvenlik_acigi_tarama !== "undefined") global.guvenlik_acigi_tarama = guvenlik_acigi_tarama;
-if (typeof baslik_analiz !== "undefined") global.baslik_analiz = baslik_analiz;
-if (typeof toplu_hedef_tara !== "undefined") global.toplu_hedef_tara = toplu_hedef_tara;
-if (typeof url_coz !== "undefined") global.url_coz = url_coz;
-if (typeof alt_ag_hesapla !== "undefined") global.alt_ag_hesapla = alt_ag_hesapla;
-if (typeof guvenlik_karnesi !== "undefined") global.guvenlik_karnesi = guvenlik_karnesi;
-if (typeof sizinti_kontrol !== "undefined") global.sizinti_kontrol = sizinti_kontrol;
-if (typeof oltalama_analiz !== "undefined") global.oltalama_analiz = oltalama_analiz;
-if (typeof rapor_olustur !== "undefined") global.rapor_olustur = rapor_olustur;
-if (typeof sertifika_zincir !== "undefined") global.sertifika_zincir = sertifika_zincir;
-if (typeof csrf_denetle !== "undefined") global.csrf_denetle = csrf_denetle;
-if (typeof acik_yonlendirme !== "undefined") global.acik_yonlendirme = acik_yonlendirme;
+if (invokedAsScript) {
+  main().catch(error => {
+    console.error(`[HATA] AlfSec başlatılamadı: ${error.message}`);
+    process.exitCode = 1;
+  });
+}
